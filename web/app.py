@@ -326,8 +326,8 @@ DISPLAY = """
 </style></head><body>
 <div class="stage">
   <img id="d" class="board" src="{{ img_url }}&t={{ cb }}">
-  {% if gameday and gif_url %}
-  <div class="gd">
+  {% if gif_url %}
+  <div class="gd"{% if gd_poll %} id="gd"{% endif %}{% if not gameday %} hidden{% endif %}>
     <img src="{{ gif_url }}" alt="GO PACK GO">
     <div class="label">GAME DAY</div>
   </div>
@@ -441,6 +441,23 @@ DISPLAY = """
     document.getElementById('d').addEventListener('click', open);
     api('/screen/status').then(function(d){ if(d.sleeping){ night(d); } }).catch(function(){});
     if({{ 'true' if panel_open else 'false' }}){ open(); }   // ?panel=1 (previewing)
+  })();
+  {%- endif %}
+
+  {%- if gd_poll %}
+
+  // game day: asked again a minute after the page loads and then every 5 minutes,
+  // so the overlay does not depend on what the board knew at page load (right
+  // after a boot the network or the clock may not be ready yet).
+  (function(){
+    var gd = document.getElementById('gd');
+    if(!gd){ return; }
+    function check(){
+      fetch({{ gd_poll|tojson }}).then(function(r){ return r.json(); })
+        .then(function(d){ gd.hidden = !d.gameday; }).catch(function(){});
+    }
+    setTimeout(check, 60000);
+    setInterval(check, 300000);
   })();
   {%- endif %}
 
@@ -704,7 +721,12 @@ def display_feed(idx):
         gameday = bool(theme.gameday_img)
     elif override == "0":
         gameday = False
-    gif_url = (url_for("gameday_gif") + (f"?device={device}" if device else "")) if gameday else ""
+    # a board with a game-day team always carries the (hidden) overlay and keeps
+    # re-asking the server, unless ?gameday= is pinning it for a preview
+    has_gd = bool(theme.gameday_team and theme.gameday_img)
+    dev_only_q = f"?device={device}" if device else ""
+    gd_poll = (url_for("gameday_json") + dev_only_q) if (has_gd and override is None) else ""
+    gif_url = (url_for("gameday_gif") + dev_only_q) if (gameday or gd_poll) else ""
 
     # sleepy-time: in the final minutes before the screen sleeps, overlay a yawning
     # GIF with a live countdown. Driven client-side (it must appear mid-session,
@@ -750,7 +772,7 @@ def display_feed(idx):
         DISPLAY, title=label, img_url=slides[start],
         slides=slides, start_slide=start, rotate_ms=rotate_ms,
         cb=int(time.time()), refresh_ms=refresh * 1000,
-        gameday=gameday, gif_url=gif_url,
+        gameday=gameday, gif_url=gif_url, gd_poll=gd_poll,
         sleep_url=sleep_url, sleep_at=sleep_at, sleep_lead_ms=sleep_lead_ms,
         screen_ctl=_screen_control(config), pc_accent=theme.accent,
         pc_hi=theme.band_stripe or "#FFFFFF",
@@ -893,6 +915,17 @@ def _trim_gif(name: str, key_white: bool = False) -> bytes:
     except Exception as exc:  # noqa: BLE001
         print(f"[gameday] gif trim failed: {exc}")
         return b""
+
+
+@app.route("/gameday.json")
+def gameday_json():
+    """Is it game day for this device's team right now? Polled by the display page."""
+    device = request.args.get("device")
+    config = load_config_for(device) if device else load_config()
+    theme = resolve_theme(config, [])
+    on = bool(theme.gameday_team and theme.gameday_img
+              and _is_gameday(theme.gameday_team, theme.tz))
+    return {"gameday": on}
 
 
 @app.route("/gameday.gif")

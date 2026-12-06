@@ -172,14 +172,17 @@ _GAMEDAY_CACHE: dict = {}
 
 def _is_gameday(team_id: str, tz: str) -> bool:
     """True if the ESPN NFL team plays today (its local calendar day). Best-effort,
-    cached ~3h so renders don't hit the network each time; any failure -> False."""
+    cached ~3h so renders don't hit the network each time; any failure -> False.
+    A FAILED lookup is only remembered for 5 minutes, so one bad moment (e.g. the
+    network still coming up after boot) can't hide game day for hours."""
     import time
     now = time.time()
     hit = _GAMEDAY_CACHE.get(team_id)
-    if hit and now - hit[0] < 3 * 3600:
+    if hit and now - hit[0] < hit[2]:
         dates = hit[1]
     else:
         dates = set()
+        ttl = 3 * 3600
         try:
             import requests
             url = ("https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/"
@@ -195,7 +198,8 @@ def _is_gameday(team_id: str, tz: str) -> bool:
                 dates.add(dt.date().isoformat())
         except Exception as exc:  # noqa: BLE001
             print(f"[display] gameday check failed: {exc}")
-        _GAMEDAY_CACHE[team_id] = (now, dates)
+            ttl = 300
+        _GAMEDAY_CACHE[team_id] = (now, dates, ttl)
     today = (datetime.now(ZoneInfo(tz)) if (ZoneInfo and tz) else datetime.now()).date()
     return today.isoformat() in dates
 ICON_BUS = ""     # fa-bus
