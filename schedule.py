@@ -10,12 +10,43 @@ Used by deploy/screen_schedule.sh (run from cron on the Pi).
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
+from pathlib import Path
 
 try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore
+
+
+# Manual "off until morning" (the touchscreen power panel). Holds the Unix time
+# the screen may come back on. It lives in /tmp on purpose: a reboot or power
+# cycle clears it, so pulling the plug always gets the normal schedule back.
+OVERRIDE_PATH = Path("/tmp/transit_screen_override")
+
+
+def manual_off_until() -> float | None:
+    """Epoch the manual screen-off lasts until, or None if there isn't one."""
+    try:
+        until = float(OVERRIDE_PATH.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if until <= time.time():
+        clear_manual_off()
+        return None
+    return until
+
+
+def set_manual_off(until: float) -> None:
+    OVERRIDE_PATH.write_text(str(float(until)))
+
+
+def clear_manual_off() -> None:
+    try:
+        OVERRIDE_PATH.unlink()
+    except OSError:
+        pass
 
 
 def _parse_hhmm(s: str) -> int:
@@ -42,7 +73,13 @@ def _board_tz(config: dict) -> str:
 
 
 def screen_state(config: dict, now: datetime | None = None) -> str:
-    """Return "off" if inside the configured off-hours window, else "on"."""
+    """Return "off" if inside the configured off-hours window, else "on".
+
+    A manual "off until morning" also reads as "off" -- but only for the live
+    check (``now`` not given), so schedule maths that passes its own ``now`` is
+    unaffected."""
+    if now is None and manual_off_until():
+        return "off"
     window = str(config.get("off_hours", "")).strip()
     if not window or "-" not in window:
         return "on"
@@ -90,10 +127,46 @@ def next_off_epoch(config: dict, now: datetime | None = None) -> float | None:
         now = datetime.now(ZoneInfo(tz)) if (tz and ZoneInfo) else datetime.now()
     today_start = now.replace(hour=start // 60, minute=start % 60,
                               second=0, microsecond=0)
-    # if we're already at/after today's start (or inside the window), aim at tomorrow
-    if today_start <= now or screen_state(config, now) == "off":
+    # already at/after today's start -> aim at tomorrow's. (Inside the window
+    # AFTER midnight, e.g. 3 AM in 22:00-06:00, the next start is still today's.)
+    if today_start <= now:
         today_start = today_start + timedelta(days=1)
     return today_start.timestamp()
+
+
+def next_on_epoch(config: dict, now: datetime | None = None) -> float | None:
+    """Unix timestamp of the NEXT moment the off-hours window ENDS (the screen
+    comes back on), or None if no off-window is configured."""
+    from datetime import timedelta
+    window = str(config.get("off_hours", "")).strip()
+    if not window or "-" not in window:
+        return None
+    _, _, end_s = window.partition("-")
+    try:
+        end = _parse_hhmm(end_s)
+    except ValueError:
+        return None
+    if now is None:
+        tz = _board_tz(config)
+        now = datetime.now(ZoneInfo(tz)) if (tz and ZoneInfo) else datetime.now()
+    on = now.replace(hour=end // 60, minute=end % 60, second=0, microsecond=0)
+    if on <= now:
+        on = on + timedelta(days=1)
+    return on.timestamp()
+
+
+def window_labels(config: dict) -> tuple[str, str]:
+    """The off-hours window as friendly clock times, e.g. ("10:00 PM", "6:00 AM")."""
+    window = str(config.get("off_hours", "")).strip()
+    start_s, _, end_s = window.partition("-")
+    out = []
+    for part in (start_s, end_s):
+        try:
+            m = _parse_hhmm(part)
+            out.append(datetime(2000, 1, 1, m // 60, m % 60).strftime("%-I:%M %p"))
+        except ValueError:
+            out.append("")
+    return out[0], out[1]
 
 
 if __name__ == "__main__":  # quick check: prints "on"/"off"

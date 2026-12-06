@@ -293,6 +293,36 @@ DISPLAY = """
       font:italic 800 2.4cqh/1 system-ui,sans-serif;letter-spacing:.03em}
   .sleep .cd{margin-top:.3cqh;color:#203731;white-space:nowrap;opacity:.95;
       font:700 2.0cqh/1 ui-monospace,SFMono-Regular,Menlo,monospace}
+  {%- if screen_ctl %}
+  /* power panel (opt-in, "screen_control"): a tap swaps the board for a full
+     screen with a live countdown to lights-out and a "sleep now" button. */
+  .pc{position:absolute;inset:0;background:var(--pc-bg);color:#fff;display:flex;
+      flex-direction:column;align-items:center;justify-content:center;text-align:center;
+      font-family:system-ui,sans-serif;-webkit-tap-highlight-color:transparent;user-select:none}
+  .pc[hidden], .nn[hidden]{display:none}
+  .pc .lead{display:flex;align-items:center;justify-content:center;gap:1.6cqw;
+      font:600 5cqh/1 system-ui,sans-serif;color:#fff}
+  .pc .lead img{height:13cqh;display:block}
+  .pc .cd{margin-top:1cqh;display:flex;align-items:flex-start;justify-content:center;gap:1.2cqw;
+      color:var(--pc-hi);font-variant-numeric:tabular-nums;
+      font:800 24cqh/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:-.02em}
+  .pc .cd .u{display:flex;flex-direction:column;align-items:center}
+  .pc .cd .u small{margin-top:.4cqh;color:#fff;letter-spacing:.14em;
+      font:700 2.3cqh/1 system-ui,sans-serif;text-transform:uppercase}
+  .pc .sub{margin-top:3.4cqh;display:flex;align-items:center;justify-content:center;gap:2cqw;
+      font:500 3.8cqh/1 system-ui,sans-serif;color:#fff}
+  .pc .sub i{width:1.5cqh;height:1.5cqh;border-radius:50%;background:var(--pc-hi)}
+  .pc .btns{margin-top:5cqh;display:flex;gap:3cqw;width:84cqw}
+  .pc button{flex:1;border-radius:2.6cqh;cursor:pointer;padding:5cqh 1cqw;
+      font:800 4.8cqh/1 system-ui,sans-serif}
+  .pc .go{border:.5cqh solid var(--pc-hi);background:var(--pc-hi);color:var(--pc-bg)}
+  .pc .back{border:.5cqh solid rgba(255,255,255,.55);background:transparent;color:#fff}
+  .pc button:active{filter:brightness(.85)}
+  /* after "sleep now": black out at once (the panel itself powers down a moment later) */
+  .nn{position:absolute;inset:0;background:#000;display:flex;align-items:center;
+      justify-content:center;text-align:center;color:#3d4a44;
+      font:600 4cqh/1.7 system-ui,sans-serif}
+  {%- endif %}
 </style></head><body>
 <div class="stage">
   <img id="d" class="board" src="{{ img_url }}&t={{ cb }}">
@@ -308,6 +338,22 @@ DISPLAY = """
     <div class="cap">sleepy time</div>
     <div class="cd" id="sleepcd"></div>
   </div>
+  {% endif %}
+  {%- if screen_ctl %}
+  <div class="pc" id="pc" hidden style="--pc-bg:{{ pc_accent }};--pc-hi:{{ pc_hi }}">
+    <div class="lead">{% if pc_gif %}<img src="{{ pc_gif }}" alt="">{% endif %}<span>Lights out in</span></div>
+    <div class="cd">
+      <div class="u"><span id="pch"></span><small>hours</small></div><span>:</span>
+      <div class="u"><span id="pcm"></span><small>minutes</small></div><span>:</span>
+      <div class="u"><span id="pcs"></span><small>seconds</small></div>
+    </div>
+    <div class="sub"><span id="pcoff"></span><i></i><span id="pcon"></span></div>
+    <div class="btns">
+      <button class="go" id="pcgo">Sleep now</button>
+      <button class="back" id="pcback">Back to trains</button>
+    </div>
+  </div>
+  <div class="nn" id="nn" hidden><div>Night night 😴<br><span id="nnon"></span></div></div>
   {% endif %}
 </div>
 <script>
@@ -328,11 +374,75 @@ DISPLAY = """
     }
     if(SLIDES.length > 1){
       arm();
+      {%- if screen_ctl %}
+      return;   // on this board a tap opens the power panel instead
+      {%- endif %}
       // touchscreen: a tap flips to the other slide, and it stays a full
       // interval before auto-rotating again
       document.addEventListener('pointerdown', function(){ next(); arm(); });
     }
   })();
+
+  {%- if screen_ctl %}
+
+  // power panel: tap the board -> when the screen next turns off + an "off until
+  // morning" button. Everything is asked from the server at tap time (never baked
+  // in at page load), so it is right however long this page has been open.
+  (function(){
+    var pc = document.getElementById('pc'), nn = document.getElementById('nn');
+    if(!pc){ return; }
+    var Q = {{ ctl_q|tojson }};
+    var info = null, skew = 0, closeT = null, tickT = null, pollT = null;
+    function api(path, method){
+      return fetch(path + Q, {method: method || 'GET'}).then(function(r){ return r.json(); });
+    }
+    function pad(n){ return (n < 10 ? '0' : '') + n; }
+    function paint(){
+      if(!info){ return; }
+      var sec = Math.round((info.off_at - (Date.now() + skew)) / 1000);
+      if(sec <= 0){ close(); return; }        // lights-out reached: the schedule takes over
+      document.getElementById('pch').textContent = Math.floor(sec / 3600);
+      document.getElementById('pcm').textContent = pad(Math.floor(sec / 60) % 60);
+      document.getElementById('pcs').textContent = pad(sec % 60);
+    }
+    function close(){ pc.hidden = true; clearTimeout(closeT); clearInterval(tickT); }
+    // stays up until dismissed; only an untouched panel returns to the trains
+    function idle(){ clearTimeout(closeT); closeT = setTimeout(close, 180000); }
+    function open(){
+      api('/screen/status').then(function(d){
+        if(!d.enabled){ return; }
+        if(d.sleeping){ night(d); return; }
+        info = d; skew = d.now - Date.now();
+        document.getElementById('pcoff').textContent = 'Turns off at ' + d.off_label;
+        document.getElementById('pcon').textContent = 'Turns on at ' + d.on_label;
+        paint(); pc.hidden = false;
+        clearInterval(tickT); tickT = setInterval(paint, 1000);
+        idle();
+      }).catch(function(){});
+    }
+    function night(d){
+      close(); nn.hidden = false;
+      document.getElementById('nnon').textContent = 'back at ' + d.on_label;
+      clearInterval(pollT);          // come back by itself once the server says so
+      pollT = setInterval(function(){
+        api('/screen/status').then(function(s){ if(!s.sleeping){ day(); } }).catch(function(){});
+      }, 30000);
+    }
+    function day(){ nn.hidden = true; clearInterval(pollT); }
+    document.getElementById('pcback').addEventListener('click', function(e){ e.stopPropagation(); close(); });
+    document.getElementById('pcgo').addEventListener('click', function(e){
+      e.stopPropagation();
+      api('/screen/sleep', 'POST').then(function(d){ if(d.sleeping){ night(d); } }).catch(function(){});
+    });
+    pc.addEventListener('pointerdown', idle);   // any touch keeps it open
+    nn.addEventListener('click', function(){                                        // tap while off -> wake
+      api('/screen/wake', 'POST').then(day).catch(function(){});
+    });
+    document.getElementById('d').addEventListener('click', open);
+    api('/screen/status').then(function(d){ if(d.sleeping){ night(d); } }).catch(function(){});
+    if({{ 'true' if panel_open else 'false' }}){ open(); }   // ?panel=1 (previewing)
+  })();
+  {%- endif %}
 
   // sleepy-time countdown. Runs client-side so it can appear mid-session without
   // a page reload, counting down to an absolute off-instant (timezone-proof).
@@ -642,7 +752,82 @@ def display_feed(idx):
         cb=int(time.time()), refresh_ms=refresh * 1000,
         gameday=gameday, gif_url=gif_url,
         sleep_url=sleep_url, sleep_at=sleep_at, sleep_lead_ms=sleep_lead_ms,
+        screen_ctl=_screen_control(config), pc_accent=theme.accent,
+        pc_hi=theme.band_stripe or "#FFFFFF",
+        pc_gif=((url_for("sleepy_gif") + (f"?device={device}" if device else ""))
+                if theme.sleep_gif else ""),
+        ctl_q=(f"?device={device}" if device else ""),
+        panel_open=request.args.get("panel") == "1",
     )
+
+
+def _screen_control(config) -> bool:
+    """The touchscreen power panel: opt-in per device ("screen_control": true),
+    and only meaningful with an off_hours window to come back on at."""
+    from schedule import next_on_epoch
+    return bool(config.get("screen_control")) and next_on_epoch(config) is not None
+
+
+def _screen_status(config) -> dict:
+    from schedule import manual_off_until, next_off_epoch, next_on_epoch, window_labels
+    if not _screen_control(config):
+        return {"enabled": False, "sleeping": False}
+    off_label, on_label = window_labels(config)
+    return {
+        "enabled": True,
+        "sleeping": manual_off_until() is not None,
+        "now": int(time.time() * 1000),
+        "off_at": int((next_off_epoch(config) or 0) * 1000),
+        "on_at": int((next_on_epoch(config) or 0) * 1000),
+        "off_label": off_label, "on_label": on_label,
+    }
+
+
+def _apply_screen_schedule() -> None:
+    """Run the same script cron runs every minute, right now, so a manual off/on
+    takes effect at once instead of at the next minute. Best-effort: on a dev
+    machine the script finds no kiosk and exits quietly."""
+    import subprocess
+    try:
+        subprocess.Popen(["bash", str(ROOT / "deploy" / "screen_schedule.sh")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        print(f"[screen] could not run screen_schedule.sh: {exc}")
+
+
+def _screen_config():
+    device = request.args.get("device")
+    return load_config_for(device) if device else load_config()
+
+
+@app.route("/screen/status")
+def screen_status():
+    return _screen_status(_screen_config())
+
+
+@app.route("/screen/sleep", methods=["POST"])
+def screen_sleep():
+    """Turn the screen off now, until the off-hours window next ends (morning)."""
+    from schedule import next_on_epoch, set_manual_off
+    config = _screen_config()
+    if not _screen_control(config):
+        return ("", 404)
+    set_manual_off(next_on_epoch(config))
+    # give the page a moment to black itself out before the panel powers down
+    import threading
+    threading.Timer(2.0, _apply_screen_schedule).start()
+    return _screen_status(config)
+
+
+@app.route("/screen/wake", methods=["POST"])
+def screen_wake():
+    from schedule import clear_manual_off
+    config = _screen_config()
+    if not _screen_control(config):
+        return ("", 404)
+    clear_manual_off()
+    _apply_screen_schedule()
+    return _screen_status(config)
 
 
 _GD_GIF_CACHE: dict = {}
