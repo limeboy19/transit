@@ -37,6 +37,10 @@ from renderer.themes import resolve_theme
 from weather import get_weather
 
 app = Flask(__name__)
+# Changes every time the app starts. The display page compares it with the one it
+# was served and reloads itself when they differ, so an update (which restarts
+# the app) reaches the screen without a reboot or power cycle.
+_BOOT_ID = str(int(time.time()))
 _display = Display(load_config())
 
 # ----------------------------------------------------------------- templates -
@@ -461,6 +465,18 @@ DISPLAY = """
   })();
   {%- endif %}
 
+  // pick up updates: the app restarts when one lands, which changes its boot id.
+  // Reload only on a good answer with a DIFFERENT id -- never while the app is
+  // down, or the kiosk would be left on a browser error page.
+  (function(){
+    var BOOT = {{ boot_id|tojson }};
+    setInterval(function(){
+      fetch('/version').then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(d){ if(d && d.boot && d.boot !== BOOT){ location.reload(); } })
+        .catch(function(){});
+    }, 60000);
+  })();
+
   // sleepy-time countdown. Runs client-side so it can appear mid-session without
   // a page reload, counting down to an absolute off-instant (timezone-proof).
   (function(){
@@ -772,7 +788,7 @@ def display_feed(idx):
         DISPLAY, title=label, img_url=slides[start],
         slides=slides, start_slide=start, rotate_ms=rotate_ms,
         cb=int(time.time()), refresh_ms=refresh * 1000,
-        gameday=gameday, gif_url=gif_url, gd_poll=gd_poll,
+        gameday=gameday, gif_url=gif_url, gd_poll=gd_poll, boot_id=_BOOT_ID,
         sleep_url=sleep_url, sleep_at=sleep_at, sleep_lead_ms=sleep_lead_ms,
         screen_ctl=_screen_control(config), pc_accent=theme.accent,
         pc_hi=theme.band_stripe or "#FFFFFF",
@@ -915,6 +931,11 @@ def _trim_gif(name: str, key_white: bool = False) -> bytes:
     except Exception as exc:  # noqa: BLE001
         print(f"[gameday] gif trim failed: {exc}")
         return b""
+
+
+@app.route("/version")
+def version():
+    return {"boot": _BOOT_ID}
 
 
 @app.route("/gameday.json")
